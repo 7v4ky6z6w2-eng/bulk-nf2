@@ -23,6 +23,7 @@ from app.gui.theme import (
     STYLESHEET, CollapsibleSection, action_card, banner, hint, page_header,
     scroll_page, style_buttons, tidy_labels,
 )
+from app.sync.catalog_export import export_catalog
 from app.sync.engine import render_report_lines, run_sync, write_dry_run_payloads
 from app.sync.name_resync import run_name_resync
 from app.sync.order_importer import fix_duplicate_orders, run_order_import
@@ -378,6 +379,23 @@ class YalidineReconcileWorker(QThread):
             self.finished_error.emit(str(exc))
 
 
+class CatalogExportWorker(QThread):
+    line = Signal(str)
+    finished_ok = Signal(dict)
+    finished_error = Signal(str)
+
+    def __init__(self, cfg, path, fmt, only_photos, zip_photos):
+        super().__init__()
+        self.args = (cfg, path)
+        self.kw = dict(fmt=fmt, only_with_photos=only_photos, photos_zip=zip_photos)
+
+    def run(self):
+        try:
+            self.finished_ok.emit(export_catalog(*self.args, log_fn=self.line.emit, **self.kw))
+        except Exception as exc:  # noqa: BLE001
+            self.finished_error.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config_path):
         super().__init__()
@@ -404,6 +422,7 @@ class MainWindow(QMainWindow):
         self.missing_sku_worker = None
         self.apply_sku_worker = None
         self.yalidine_worker = None
+        self.export_worker = None
 
         self._conns_ok = False
         self._build_shell()
@@ -813,10 +832,65 @@ class MainWindow(QMainWindow):
         resync_layout.addLayout(resync_btn_row)
         layout.addWidget(resync_group)
 
+        export_group = QGroupBox("Share your catalog (for a partner)")
+        export_form = QVBoxLayout(export_group)
+        export_form.addWidget(QLabel(
+            "Makes one file with every published product: reference, name, prices, "
+            "stock, category and photo links. Opens in Excel. Send it to your partner "
+            "instead of giving them access to your store."
+        ))
+        row = QHBoxLayout()
+        self.export_format = QComboBox()
+        self.export_format.addItem("Excel / CSV file (.csv)", "csv")
+        self.export_format.addItem("JSON file (for developers)", "json")
+        row.addWidget(self.export_format)
+        self.export_only_photos = QCheckBox("Only products that have a photo")
+        self.export_only_photos.setChecked(True)
+        row.addWidget(self.export_only_photos)
+        self.export_zip = QCheckBox("Also save the photos in a zip")
+        row.addWidget(self.export_zip)
+        row.addStretch()
+        export_form.addLayout(row)
+        self.export_btn = QPushButton("Export catalog now")
+        self.export_btn.clicked.connect(self._start_export)
+        export_form.addWidget(self.export_btn)
+        layout.addWidget(export_group)
+
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         layout.addWidget(self.log_view)
         return widget
+
+    def _start_export(self):
+        if self.export_worker and self.export_worker.isRunning():
+            return
+        fmt = self.export_format.currentData()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save catalog as", f"catalog.{fmt}", "Catalog (*.csv *.json)")
+        if not path:
+            return
+        self.export_btn.setEnabled(False)
+        self.log_view.clear()
+        self.export_worker = CatalogExportWorker(
+            self._collect_config(), path, fmt,
+            self.export_only_photos.isChecked(), self.export_zip.isChecked())
+        self.export_worker.line.connect(self.log_view.appendPlainText)
+        self.export_worker.finished_ok.connect(self._export_done)
+        self.export_worker.finished_error.connect(self._export_failed)
+        self.export_worker.start()
+
+    def _export_done(self, report):
+        self.export_btn.setEnabled(True)
+        self.statusBar().showMessage(f"Catalog saved: {report['products']} products.", 8000)
+        QMessageBox.information(
+            self, "Catalog exported",
+            f"{report['products']} products saved to:\n{report['path']}"
+            + (f"\n\nPhotos ({report['photos']}) saved to:\n{report['zip_path']}"
+               if report.get("zip_path") else ""))
+
+    def _export_failed(self, message):
+        self.export_btn.setEnabled(True)
+        self.log_view.appendPlainText(f"FAILED: {message}")
 
     def _start_sync(self, dry_run):
         if self.worker and self.worker.isRunning():
